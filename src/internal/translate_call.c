@@ -209,6 +209,19 @@ ssize_t _pwrite_(const int filedes, void *buffer, size_t nbyte, off_t offset) {
                                  offset);
 }
 
+int _symlink_(const char *target, const char *linkpath) {
+        if (_create_(linkpath, FILE_TYPE_SYMLINK) < 0) {
+                return -1;
+        }
+        int fd = _open_(linkpath, O_WRONLY | O_SYMLINK);
+        if (fd < 0) {
+                return -1;
+        }
+        _write_(fd, (void *)target, strlen(target));
+        _close_(fd);
+        return 0;
+}
+
 pid_t _fork_() { return (int)syscall_impl(HONEY_SYS_FORK, 0, 0, 0, 0); }
 
 int _open_(const char *path, const int oflag, ...) {
@@ -474,6 +487,10 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                 return _fork_();
         case SYS_mkdir:
                 return _mkdir_(PTR(a1), a2);
+        case SYS_symlink:
+                return _symlink_(PTR(a1), PTR(a2));
+        case SYS_symlinkat:
+                return _symlink_(PTR(a1), PTR(a3));
         case SYS_mknod:
                 if (a2 & S_IFIFO) {
                         return _create_(PTR(a1), FILE_TYPE_FIFO);
