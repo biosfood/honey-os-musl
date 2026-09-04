@@ -471,10 +471,24 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                 return _open_(PTR(a1), a2);
         case SYS_write:
                 return _write_(a1, PTR(a2), a3);
+#ifdef SYS_pwrite64
+        case SYS_pwrite64:
+                return _pwrite_(a1, PTR(a2), a3, a4);
+#elif defined(SYS_pwrite)
+        case SYS_pwrite:
+                return _pwrite_(a1, PTR(a2), a3, a4);
+#endif
         case SYS_writev:
                 return _writev_(a1, PTR(a2), a3);
         case SYS_read:
                 return _read_(a1, PTR(a2), a3);
+#ifdef SYS_pread64
+        case SYS_pread64:
+                return _pread_(a1, PTR(a2), a3, a4);
+#elif defined(SYS_pread)
+        case SYS_pread:
+                return _pread_(a1, PTR(a2), a3, a4);
+#endif
         case SYS_execve:
                 return _execve_(PTR(a1), PTR(a2), PTR(a3));
         case SYS_mmap:
