@@ -3,6 +3,7 @@
 //
 #include "sys/wait.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -15,6 +16,46 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#define MAX_TRACKED_FDS 128
+
+static int fd_modes[MAX_TRACKED_FDS];
+static int fd_modes_initialized = 0;
+static int dup_tmp_fds[MAX_TRACKED_FDS];
+
+static void init_fd_modes(void) {
+        if (!fd_modes_initialized) {
+                fd_modes[0] = O_RDONLY;
+                fd_modes[1] = O_WRONLY;
+                fd_modes[2] = O_WRONLY;
+                for (int i = 3; i < MAX_TRACKED_FDS; i++) {
+                        fd_modes[i] = -1;
+                }
+                fd_modes_initialized = 1;
+        }
+}
+
+static void set_fd_mode(int fd, int mode) {
+        init_fd_modes();
+        if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+                fd_modes[fd] = mode & 3;
+        }
+}
+
+static int get_fd_mode(int fd) {
+        init_fd_modes();
+        if (fd >= 0 && fd < MAX_TRACKED_FDS && fd_modes[fd] != -1) {
+                return fd_modes[fd];
+        }
+        return O_RDWR;
+}
+
+static void clear_fd_mode(int fd) {
+        init_fd_modes();
+        if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+                fd_modes[fd] = -1;
+        }
+}
 
 struct statx {
         uint32_t stx_mask;
@@ -76,6 +117,7 @@ extern uint32_t syscall_impl(uint32_t function, uint32_t parameter0,
                              uint32_t parameter3);
 
 int _close_(int fildes) {
+        clear_fd_mode(fildes);
         return (int)syscall_impl(HONEY_SYS_CLOSE, fildes, 0, 0, 0);
 }
 
@@ -171,14 +213,21 @@ pid_t _fork_() { return (int)syscall_impl(HONEY_SYS_FORK, 0, 0, 0, 0); }
 
 int _open_(const char *path, const int oflag, ...) {
         int retval = (int)syscall_impl(HONEY_SYS_OPEN, U32(path), oflag, 0, 0);
-        if (retval > 0 || !(oflag & O_CREAT)) {
+        if (retval >= 0 || !(oflag & O_CREAT)) {
+                if (retval >= 0) {
+                        set_fd_mode(retval, oflag);
+                }
                 return retval;
         }
         retval = _create_(path, FILE_TYPE_FILE);
         if (retval < 0) {
                 return retval;
         }
-        return (int)syscall_impl(HONEY_SYS_OPEN, U32(path), oflag, 0, 0);
+        retval = (int)syscall_impl(HONEY_SYS_OPEN, U32(path), oflag, 0, 0);
+        if (retval >= 0) {
+                set_fd_mode(retval, oflag);
+        }
+        return retval;
 }
 
 int _execv_(const char *path, char *const argv[]) {
@@ -280,6 +329,127 @@ long _brk_(long addr) {
         return current_brk;
 }
 
+int _pipe_(int fd[2]) {
+        if (!fd) {
+                return -EFAULT;
+        }
+        int rfd = _open_("/kernel/pipe", O_RDONLY);
+        if (rfd < 0) {
+                return -EMFILE;
+        }
+        char path[32];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", rfd);
+        int wfd = _open_(path, O_WRONLY);
+        if (wfd < 0) {
+                _close_(rfd);
+                return -EMFILE;
+        }
+        fd[0] = rfd;
+        fd[1] = wfd;
+        set_fd_mode(rfd, O_RDONLY);
+        set_fd_mode(wfd, O_WRONLY);
+        return 0;
+}
+
+int _pipe2_(int fd[2], int flags) {
+        if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
+                return -EINVAL;
+        }
+        return _pipe_(fd);
+}
+
+int _dup_(int oldfd) {
+        if (oldfd < 0 || oldfd >= MAX_TRACKED_FDS) {
+                return -EBADF;
+        }
+        int mode = get_fd_mode(oldfd);
+        char path[32];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", oldfd);
+        int newfd = _open_(path, mode);
+        if (newfd < 0) {
+                return -EBADF;
+        }
+        set_fd_mode(newfd, mode);
+        return newfd;
+}
+
+int _dup2_(int oldfd, int newfd) {
+        if (oldfd < 0 || newfd < 0 || oldfd >= MAX_TRACKED_FDS || newfd >= MAX_TRACKED_FDS) {
+                return -EBADF;
+        }
+
+        char path[32];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", oldfd);
+
+        if (oldfd == newfd) {
+                int probe = _open_(path, O_RDONLY);
+                if (probe < 0) {
+                        return -EBADF;
+                }
+                _close_(probe);
+                return newfd;
+        }
+
+        int mode = get_fd_mode(oldfd);
+
+        int probe = _open_(path, mode);
+        if (probe < 0) {
+                return -EBADF;
+        }
+
+        if (probe == newfd) {
+                set_fd_mode(newfd, mode);
+                return newfd;
+        }
+
+        _close_(probe);
+        _close_(newfd);
+
+        int tmp_count = 0;
+        int target_fd = -1;
+
+        while (1) {
+                int next_fd = _open_(path, mode);
+                if (next_fd < 0) {
+                        break;
+                }
+                if (next_fd == newfd) {
+                        target_fd = next_fd;
+                        break;
+                }
+                if (next_fd > newfd) {
+                        _close_(next_fd);
+                        break;
+                }
+                if (tmp_count < MAX_TRACKED_FDS) {
+                        dup_tmp_fds[tmp_count++] = next_fd;
+                } else {
+                        _close_(next_fd);
+                        break;
+                }
+        }
+
+        for (int i = 0; i < tmp_count; i++) {
+                _close_(dup_tmp_fds[i]);
+        }
+
+        if (target_fd == newfd) {
+                set_fd_mode(newfd, mode);
+                return newfd;
+        }
+        return -EMFILE;
+}
+
+int _dup3_(int oldfd, int newfd, int flags) {
+        if (oldfd == newfd) {
+                return -EINVAL;
+        }
+        if (flags & ~O_CLOEXEC) {
+                return -EINVAL;
+        }
+        return _dup2_(oldfd, newfd);
+}
+
 long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                     long a6) {
         switch (n) {
@@ -311,6 +481,16 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                 break;
         case SYS_close:
                 return _close_(a1);
+        case SYS_pipe:
+                return _pipe_(PTR(a1));
+        case SYS_pipe2:
+                return _pipe2_(PTR(a1), a2);
+        case SYS_dup:
+                return _dup_(a1);
+        case SYS_dup2:
+                return _dup2_(a1, a2);
+        case SYS_dup3:
+                return _dup3_(a1, a2, a3);
         case SYS_set_thread_area:
                 return (long)syscall_impl(HONEY_SYS_SET_GP, a1, 0, 0, 0);
         case SYS_get_thread_area:
