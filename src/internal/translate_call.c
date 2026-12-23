@@ -319,6 +319,15 @@ void _exit_(int status) {
         _close_(fd);
 }
 
+void _thread_exit_(void *result) {
+        int fd = _open_("/proc/self/threads/self/status", O_WRONLY);
+        if (fd >= 0) {
+                _write_(fd, &result, 4);
+                _close_(fd);
+        }
+        _exit_(-1);
+}
+
 uintptr_t tp;
 
 extern int _end; 
@@ -537,6 +546,8 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
         case SYS_wait4:
                 return _wait4_(a1, PTR(a2), a3, PTR(a4));
         case SYS_exit:
+                _thread_exit_(PTR(a1));
+                return 0;
         case SYS_exit_group:
                 _exit_(a1);
                 return 0;

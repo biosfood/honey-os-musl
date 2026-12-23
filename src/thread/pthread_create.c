@@ -167,6 +167,7 @@ _Noreturn void __pthread_exit(void *result)
 		__unmapself(self->map_base, self->map_size);
 	}
 
+	__tl_unlock();
         int fd = open("/proc/self/threads/self/status", O_WRONLY);
         // does not return
         write(fd, &result, 4);
