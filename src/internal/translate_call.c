@@ -5,17 +5,22 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_TRACKED_FDS 512
@@ -781,13 +786,498 @@ static uint32_t get_random_u32(void) {
         return rng_state;
 }
 
-ssize_t _getrandom_(void *buf, size_t buflen, unsigned int flags) {
+static ssize_t _getrandom_(void *buf, size_t buflen, unsigned int flags) {
         (void)flags;
         uint8_t *b = (uint8_t *)buf;
         for (size_t i = 0; i < buflen; i++) {
                 b[i] = (uint8_t)(get_random_u32() & 0xFF);
         }
         return (ssize_t)buflen;
+}
+
+// --- Clock & Sleep (/dev/clock) ---
+
+static int _read_clock_ns_(clockid_t clk, uint64_t *out_ns) {
+        const char *path = "/dev/clock/monotonic";
+        if (clk == CLOCK_REALTIME
+#ifdef CLOCK_REALTIME_COARSE
+            || clk == CLOCK_REALTIME_COARSE
+#endif
+        ) {
+                path = "/dev/clock/realtime";
+        }
+        int fd = _open_(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+                *out_ns = 0;
+                return 0;
+        }
+        uint64_t ns = 0;
+        ssize_t n = _read_(fd, &ns, sizeof(ns));
+        _close_(fd);
+        if (n < (ssize_t)sizeof(ns)) {
+                *out_ns = 0;
+                return 0;
+        }
+        *out_ns = ns;
+        return 0;
+}
+
+static int _clock_gettime64_(clockid_t clk, struct timespec *ts) {
+        if (!ts) {
+                return -EFAULT;
+        }
+        uint64_t ns = 0;
+        _read_clock_ns_(clk, &ns);
+        ts->tv_sec = (time_t)(ns / 1000000000ULL);
+        ts->tv_nsec = (long)(ns % 1000000000ULL);
+        return 0;
+}
+
+static int _clock_gettime32_(clockid_t clk, long ts32[2]) {
+        if (!ts32) {
+                return -EFAULT;
+        }
+        uint64_t ns = 0;
+        _read_clock_ns_(clk, &ns);
+        ts32[0] = (long)(ns / 1000000000ULL);
+        ts32[1] = (long)(ns % 1000000000ULL);
+        return 0;
+}
+
+static int _clock_settime64_(clockid_t clk, const struct timespec *ts) {
+        if (!ts) {
+                return -EFAULT;
+        }
+        if (clk != CLOCK_REALTIME) {
+                return -EINVAL;
+        }
+        int fd = _open_("/dev/clock/realtime", O_WRONLY | O_CLOEXEC);
+        if (fd < 0) {
+                return fd;
+        }
+        uint64_t ns = (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+        ssize_t n = _write_(fd, &ns, sizeof(ns));
+        _close_(fd);
+        return n == (ssize_t)sizeof(ns) ? 0 : -EIO;
+}
+
+static int _gettimeofday32_(long tv32[2]) {
+        if (!tv32) {
+                return -EFAULT;
+        }
+        uint64_t ns = 0;
+        _read_clock_ns_(CLOCK_REALTIME, &ns);
+        tv32[0] = (long)(ns / 1000000000ULL);
+        tv32[1] = (long)((ns % 1000000000ULL) / 1000ULL);
+        return 0;
+}
+
+static int _sleep_ms_(uint64_t ms) {
+        if (ms == 0) {
+                syscall_impl(HONEY_SYS_YIELD, 0, 0, 0, 0);
+                return 0;
+        }
+        char path[48];
+        snprintf(path, sizeof(path), "/dev/clock/sleep/%llu",
+                 (unsigned long long)ms);
+        int fd = _open_(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+                syscall_impl(HONEY_SYS_YIELD, 0, 0, 0, 0);
+                return 0;
+        }
+        uint64_t done = 0;
+        _read_(fd, &done, sizeof(done));
+        _close_(fd);
+        return 0;
+}
+
+static int _clock_nanosleep_ns_(clockid_t clk, int flags, int64_t sec,
+                                int64_t nsec) {
+        if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) {
+                return -EINVAL;
+        }
+        uint64_t target_ns =
+            (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
+        uint64_t wait_ns = target_ns;
+        if (flags & TIMER_ABSTIME) {
+                uint64_t now_ns = 0;
+                _read_clock_ns_(clk, &now_ns);
+                if (target_ns <= now_ns) {
+                        return 0;
+                }
+                wait_ns = target_ns - now_ns;
+        }
+        if (wait_ns == 0) {
+                syscall_impl(HONEY_SYS_YIELD, 0, 0, 0, 0);
+                return 0;
+        }
+        uint64_t ms = (wait_ns + 999999ULL) / 1000000ULL;
+        return _sleep_ms_(ms);
+}
+
+// --- I/O Multiplexing (/kernel/poll + /dev/clock/sleep) ---
+
+#define KERNEL_POLL_CMD_SET 1
+#define KERNEL_POLL_CMD_ADD 2
+#define KERNEL_POLL_CMD_MOD 3
+#define KERNEL_POLL_CMD_DEL 4
+#define KERNEL_POLL_FLAG_NONBLOCK 1
+#define POLL_TIMER_SENTINEL UINT64_MAX
+
+typedef struct __attribute__((packed)) {
+        int32_t fd;
+        uint16_t events;
+        uint16_t revents;
+        uint64_t user_data;
+} KernelPollEntry;
+
+typedef struct __attribute__((packed)) {
+        uint32_t cmd;
+        uint32_t flags;
+        uint32_t count;
+} KernelPollWriteHeader;
+
+static int _kpoll_write_cmd_(int pfd, uint32_t cmd, uint32_t flags,
+                             const KernelPollEntry *entries, uint32_t count) {
+        size_t total = sizeof(KernelPollWriteHeader) +
+                       (size_t)count * sizeof(KernelPollEntry);
+        uint8_t stack_buf[sizeof(KernelPollWriteHeader) +
+                          65 * sizeof(KernelPollEntry)];
+        uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : malloc(total);
+        if (!buf) {
+                return -ENOMEM;
+        }
+        KernelPollWriteHeader hdr;
+        hdr.cmd = cmd;
+        hdr.flags = flags;
+        hdr.count = count;
+        memcpy(buf, &hdr, sizeof(hdr));
+        if (count > 0 && entries) {
+                memcpy(buf + sizeof(hdr), entries,
+                       (size_t)count * sizeof(KernelPollEntry));
+        }
+        ssize_t w = _write_(pfd, buf, total);
+        if (buf != stack_buf) {
+                free(buf);
+        }
+        return w < 0 ? (int)w : 0;
+}
+
+static int _poll_ms_(struct pollfd *fds, nfds_t nfds, int64_t timeout_ms) {
+        if (nfds > MAX_TRACKED_FDS) {
+                return -EINVAL;
+        }
+        for (nfds_t i = 0; i < nfds; i++) {
+                fds[i].revents = 0;
+        }
+        if (nfds == 0) {
+                if (timeout_ms > 0) {
+                        _sleep_ms_((uint64_t)timeout_ms);
+                }
+                return 0;
+        }
+        if (!fds) {
+                return -EFAULT;
+        }
+
+        int pfd = _open_("/kernel/poll", O_RDWR | O_CLOEXEC);
+        if (pfd < 0) {
+                return pfd;
+        }
+
+        KernelPollEntry stack_in[65];
+        KernelPollEntry stack_out[65];
+        size_t max_entries = (size_t)nfds + 1;
+        KernelPollEntry *in_entries =
+            max_entries <= 65
+                ? stack_in
+                : (KernelPollEntry *)malloc(max_entries * sizeof(KernelPollEntry));
+        KernelPollEntry *out_entries =
+            max_entries <= 65
+                ? stack_out
+                : (KernelPollEntry *)malloc(max_entries * sizeof(KernelPollEntry));
+        if (!in_entries || !out_entries) {
+                if (in_entries && in_entries != stack_in) free(in_entries);
+                if (out_entries && out_entries != stack_out) free(out_entries);
+                _close_(pfd);
+                return -ENOMEM;
+        }
+
+        for (nfds_t i = 0; i < nfds; i++) {
+                in_entries[i].fd = fds[i].fd;
+                in_entries[i].events = (uint16_t)fds[i].events;
+                in_entries[i].revents = 0;
+                in_entries[i].user_data = (uint64_t)i;
+        }
+
+        // Fast non-blocking check first (avoids opening /dev/clock/sleep if already ready)
+        int rc = _kpoll_write_cmd_(pfd, KERNEL_POLL_CMD_SET,
+                                   KERNEL_POLL_FLAG_NONBLOCK, in_entries,
+                                   (uint32_t)nfds);
+        if (rc < 0) {
+                if (in_entries != stack_in) free(in_entries);
+                if (out_entries != stack_out) free(out_entries);
+                _close_(pfd);
+                return rc;
+        }
+
+        ssize_t nbytes = _read_(pfd, out_entries,
+                                max_entries * sizeof(KernelPollEntry));
+        int ready_count = 0;
+        if (nbytes > 0) {
+                size_t got = (size_t)nbytes / sizeof(KernelPollEntry);
+                for (size_t i = 0; i < got; i++) {
+                        uint64_t idx = out_entries[i].user_data;
+                        if (idx < nfds) {
+                                fds[idx].revents = (short)out_entries[i].revents;
+                                ready_count++;
+                        }
+                }
+        }
+
+        if (ready_count > 0 || timeout_ms == 0) {
+                if (in_entries != stack_in) free(in_entries);
+                if (out_entries != stack_out) free(out_entries);
+                _close_(pfd);
+                return ready_count;
+        }
+
+        // Blocking wait (optionally with /dev/clock/sleep/<timeout_ms>)
+        int timer_fd = -1;
+        uint32_t total_count = (uint32_t)nfds;
+        if (timeout_ms > 0) {
+                char tpath[48];
+                snprintf(tpath, sizeof(tpath), "/dev/clock/sleep/%llu",
+                         (unsigned long long)timeout_ms);
+                timer_fd = _open_(tpath, O_RDONLY | O_CLOEXEC);
+                if (timer_fd < 0) {
+                        // Clock daemon not mounted yet; yield once and return 0
+                        if (in_entries != stack_in) free(in_entries);
+                        if (out_entries != stack_out) free(out_entries);
+                        _close_(pfd);
+                        syscall_impl(HONEY_SYS_YIELD, 0, 0, 0, 0);
+                        return 0;
+                }
+                in_entries[total_count].fd = timer_fd;
+                in_entries[total_count].events = POLLIN;
+                in_entries[total_count].revents = 0;
+                in_entries[total_count].user_data = POLL_TIMER_SENTINEL;
+                total_count++;
+        }
+
+        rc = _kpoll_write_cmd_(pfd, KERNEL_POLL_CMD_SET, 0, in_entries,
+                               total_count);
+        if (rc == 0) {
+                nbytes = _read_(pfd, out_entries,
+                                max_entries * sizeof(KernelPollEntry));
+                if (nbytes > 0) {
+                        size_t got = (size_t)nbytes / sizeof(KernelPollEntry);
+                        for (size_t i = 0; i < got; i++) {
+                                uint64_t idx = out_entries[i].user_data;
+                                if (idx != POLL_TIMER_SENTINEL && idx < nfds) {
+                                        fds[idx].revents =
+                                            (short)out_entries[i].revents;
+                                        ready_count++;
+                                }
+                        }
+                }
+        }
+
+        if (timer_fd >= 0) {
+                _close_(timer_fd);
+        }
+        _close_(pfd);
+        if (in_entries != stack_in) free(in_entries);
+        if (out_entries != stack_out) free(out_entries);
+        return rc < 0 ? rc : ready_count;
+}
+
+static int64_t _timespec_to_ms_(int64_t sec, int64_t nsec) {
+        if (sec < 0 || nsec < 0) {
+                return -1;
+        }
+        if (sec == 0 && nsec == 0) {
+                return 0;
+        }
+        return sec * 1000LL + (nsec + 999999LL) / 1000000LL;
+}
+
+static int _select_ms_(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
+                       int64_t timeout_ms) {
+        if (nfds < 0 || nfds > FD_SETSIZE) {
+                return -EINVAL;
+        }
+        struct pollfd pfds[MAX_TRACKED_FDS];
+        nfds_t count = 0;
+        int limit = nfds < MAX_TRACKED_FDS ? nfds : MAX_TRACKED_FDS;
+        for (int fd = 0; fd < limit; fd++) {
+                short ev = 0;
+                if (rfds && FD_ISSET(fd, rfds)) ev |= POLLIN;
+                if (wfds && FD_ISSET(fd, wfds)) ev |= POLLOUT;
+                if (efds && FD_ISSET(fd, efds)) ev |= POLLPRI;
+                if (ev) {
+                        pfds[count].fd = fd;
+                        pfds[count].events = ev;
+                        pfds[count].revents = 0;
+                        count++;
+                }
+        }
+
+        int rc = _poll_ms_(pfds, count, timeout_ms);
+        if (rc < 0) {
+                return rc;
+        }
+        if (rfds) FD_ZERO(rfds);
+        if (wfds) FD_ZERO(wfds);
+        if (efds) FD_ZERO(efds);
+
+        int total_bits = 0;
+        for (nfds_t i = 0; i < count; i++) {
+                short rev = pfds[i].revents;
+                if (rev & POLLNVAL) {
+                        return -EBADF;
+                }
+                if (rfds && (pfds[i].events & POLLIN) &&
+                    (rev & (POLLIN | POLLHUP | POLLERR))) {
+                        FD_SET(pfds[i].fd, rfds);
+                        total_bits++;
+                }
+                if (wfds && (pfds[i].events & POLLOUT) &&
+                    (rev & (POLLOUT | POLLERR))) {
+                        FD_SET(pfds[i].fd, wfds);
+                        total_bits++;
+                }
+                if (efds && (pfds[i].events & POLLPRI) && (rev & POLLPRI)) {
+                        FD_SET(pfds[i].fd, efds);
+                        total_bits++;
+                }
+        }
+        return total_bits;
+}
+
+static int _epoll_create1_(int flags) {
+        if (flags & ~EPOLL_CLOEXEC) {
+                return -EINVAL;
+        }
+        return _open_("/kernel/poll",
+                      O_RDWR | ((flags & EPOLL_CLOEXEC) ? O_CLOEXEC : 0));
+}
+
+static int _epoll_ctl_(int epfd, int op, int fd, struct epoll_event *ev) {
+        uint32_t cmd = 0;
+        if (op == EPOLL_CTL_ADD) {
+                cmd = KERNEL_POLL_CMD_ADD;
+        } else if (op == EPOLL_CTL_MOD) {
+                cmd = KERNEL_POLL_CMD_MOD;
+        } else if (op == EPOLL_CTL_DEL) {
+                cmd = KERNEL_POLL_CMD_DEL;
+        } else {
+                return -EINVAL;
+        }
+        if (cmd != KERNEL_POLL_CMD_DEL && !ev) {
+                return -EFAULT;
+        }
+        KernelPollEntry entry;
+        entry.fd = fd;
+        entry.events = ev ? (uint16_t)(ev->events & 0xFFFF) : 0;
+        entry.revents = 0;
+        entry.user_data = ev ? ev->data.u64 : 0;
+        return _kpoll_write_cmd_(epfd, cmd, 0, &entry, 1);
+}
+
+static int _epoll_wait_ms_(int epfd, struct epoll_event *events, int maxevents,
+                           int64_t timeout_ms) {
+        if (maxevents <= 0) {
+                return -EINVAL;
+        }
+        if (!events) {
+                return -EFAULT;
+        }
+        size_t cap = (size_t)maxevents + 1;
+        KernelPollEntry stack_out[65];
+        KernelPollEntry *out =
+            cap <= 65 ? stack_out
+                      : (KernelPollEntry *)malloc(cap * sizeof(KernelPollEntry));
+        if (!out) {
+                return -ENOMEM;
+        }
+
+        // Fast non-blocking check when timeout_ms >= 0
+        if (timeout_ms >= 0) {
+                int old_fl = _fcntl_(epfd, F_GETFL, 0);
+                if (old_fl < 0) {
+                        if (out != stack_out) free(out);
+                        return -EBADF;
+                }
+                if (!(old_fl & O_NONBLOCK)) {
+                        _fcntl_(epfd, F_SETFL, old_fl | O_NONBLOCK);
+                }
+                ssize_t nbytes = _read_(epfd, out, cap * sizeof(KernelPollEntry));
+                if (!(old_fl & O_NONBLOCK)) {
+                        _fcntl_(epfd, F_SETFL, old_fl);
+                }
+                int count = 0;
+                if (nbytes > 0) {
+                        size_t got = (size_t)nbytes / sizeof(KernelPollEntry);
+                        for (size_t i = 0; i < got && count < maxevents; i++) {
+                                if (out[i].user_data != POLL_TIMER_SENTINEL) {
+                                        events[count].events = out[i].revents;
+                                        events[count].data.u64 = out[i].user_data;
+                                        count++;
+                                }
+                        }
+                }
+                if (count > 0 || timeout_ms == 0) {
+                        if (out != stack_out) free(out);
+                        return count;
+                }
+        }
+
+        // Blocking wait (optionally attaching /dev/clock/sleep/<timeout_ms>)
+        int timer_fd = -1;
+        if (timeout_ms > 0) {
+                char tpath[48];
+                snprintf(tpath, sizeof(tpath), "/dev/clock/sleep/%llu",
+                         (unsigned long long)timeout_ms);
+                timer_fd = _open_(tpath, O_RDONLY | O_CLOEXEC);
+                if (timer_fd < 0) {
+                        if (out != stack_out) free(out);
+                        syscall_impl(HONEY_SYS_YIELD, 0, 0, 0, 0);
+                        return 0;
+                }
+                KernelPollEntry te;
+                te.fd = timer_fd;
+                te.events = POLLIN;
+                te.revents = 0;
+                te.user_data = POLL_TIMER_SENTINEL;
+                _kpoll_write_cmd_(epfd, KERNEL_POLL_CMD_ADD, 0, &te, 1);
+        }
+
+        ssize_t nbytes = _read_(epfd, out, cap * sizeof(KernelPollEntry));
+
+        if (timer_fd >= 0) {
+                KernelPollEntry te;
+                te.fd = timer_fd;
+                te.events = 0;
+                te.revents = 0;
+                te.user_data = POLL_TIMER_SENTINEL;
+                _kpoll_write_cmd_(epfd, KERNEL_POLL_CMD_DEL, 0, &te, 1);
+                _close_(timer_fd);
+        }
+
+        int count = 0;
+        if (nbytes > 0) {
+                size_t got = (size_t)nbytes / sizeof(KernelPollEntry);
+                for (size_t i = 0; i < got && count < maxevents; i++) {
+                        if (out[i].user_data != POLL_TIMER_SENTINEL) {
+                                events[count].events = out[i].revents;
+                                events[count].data.u64 = out[i].user_data;
+                                count++;
+                        }
+                }
+        }
+        if (out != stack_out) free(out);
+        return nbytes < 0 ? (int)nbytes : count;
 }
 
 long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
@@ -946,9 +1436,134 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                 return 0;
 #endif
 #ifdef SYS_nanosleep
-        case SYS_nanosleep:
-                syscall_impl(HONEY_SYS_YIELD, 0, 0, 0, 0);
+        case SYS_nanosleep: {
+                const long *req32 = (const long *)PTR(a1);
+                if (!req32) return -EFAULT;
+                return _clock_nanosleep_ns_(CLOCK_REALTIME, 0, req32[0],
+                                            req32[1]);
+        }
+#endif
+#ifdef SYS_clock_nanosleep_time32
+        case SYS_clock_nanosleep_time32: {
+                const long *req32 = (const long *)PTR(a3);
+                if (!req32) return -EFAULT;
+                return _clock_nanosleep_ns_((clockid_t)a1, (int)a2, req32[0],
+                                            req32[1]);
+        }
+#endif
+#ifdef SYS_clock_nanosleep_time64
+        case SYS_clock_nanosleep_time64: {
+                const long long *req64 = (const long long *)PTR(a3);
+                if (!req64) return -EFAULT;
+                return _clock_nanosleep_ns_((clockid_t)a1, (int)a2, req64[0],
+                                            req64[1]);
+        }
+#endif
+#ifdef SYS_clock_gettime64
+        case SYS_clock_gettime64:
+                return _clock_gettime64_((clockid_t)a1, PTR(a2));
+#endif
+#ifdef SYS_clock_gettime32
+        case SYS_clock_gettime32:
+                return _clock_gettime32_((clockid_t)a1, PTR(a2));
+#endif
+#ifdef SYS_clock_settime64
+        case SYS_clock_settime64:
+                return _clock_settime64_((clockid_t)a1, PTR(a2));
+#endif
+#ifdef SYS_clock_getres_time64
+        case SYS_clock_getres_time64: {
+                struct timespec *ts = (struct timespec *)PTR(a2);
+                if (ts) {
+                        ts->tv_sec = 0;
+                        ts->tv_nsec = 1000000;
+                }
                 return 0;
+        }
+#endif
+#ifdef SYS_clock_getres_time32
+        case SYS_clock_getres_time32: {
+                long *ts32 = (long *)PTR(a2);
+                if (ts32) {
+                        ts32[0] = 0;
+                        ts32[1] = 1000000;
+                }
+                return 0;
+        }
+#endif
+#ifdef SYS_gettimeofday_time32
+        case SYS_gettimeofday_time32:
+                return _gettimeofday32_(PTR(a1));
+#endif
+#ifdef SYS_poll
+        case SYS_poll:
+                return _poll_ms_(PTR(a1), (nfds_t)a2, (int64_t)(int)a3);
+#endif
+#ifdef SYS_ppoll
+        case SYS_ppoll: {
+                const long *ts32 = (const long *)PTR(a3);
+                int64_t ms = ts32 ? _timespec_to_ms_(ts32[0], ts32[1]) : -1;
+                return _poll_ms_(PTR(a1), (nfds_t)a2, ms);
+        }
+#endif
+#ifdef SYS_ppoll_time64
+        case SYS_ppoll_time64: {
+                const long long *ts64 = (const long long *)PTR(a3);
+                int64_t ms = ts64 ? _timespec_to_ms_(ts64[0], ts64[1]) : -1;
+                return _poll_ms_(PTR(a1), (nfds_t)a2, ms);
+        }
+#endif
+#ifdef SYS__newselect
+        case SYS__newselect: {
+                const long *tv32 = (const long *)PTR(a5);
+                int64_t ms =
+                    tv32 ? _timespec_to_ms_(tv32[0], (int64_t)tv32[1] * 1000LL)
+                         : -1;
+                return _select_ms_((int)a1, PTR(a2), PTR(a3), PTR(a4), ms);
+        }
+#endif
+#ifdef SYS_pselect6
+        case SYS_pselect6: {
+                const long *ts32 = (const long *)PTR(a5);
+                int64_t ms = ts32 ? _timespec_to_ms_(ts32[0], ts32[1]) : -1;
+                return _select_ms_((int)a1, PTR(a2), PTR(a3), PTR(a4), ms);
+        }
+#endif
+#ifdef SYS_pselect6_time64
+        case SYS_pselect6_time64: {
+                const long long *ts64 = (const long long *)PTR(a5);
+                int64_t ms = ts64 ? _timespec_to_ms_(ts64[0], ts64[1]) : -1;
+                return _select_ms_((int)a1, PTR(a2), PTR(a3), PTR(a4), ms);
+        }
+#endif
+#ifdef SYS_epoll_create
+        case SYS_epoll_create:
+                return a1 <= 0 ? -EINVAL : _epoll_create1_(0);
+#endif
+#ifdef SYS_epoll_create1
+        case SYS_epoll_create1:
+                return _epoll_create1_((int)a1);
+#endif
+#ifdef SYS_epoll_ctl
+        case SYS_epoll_ctl:
+                return _epoll_ctl_((int)a1, (int)a2, (int)a3, PTR(a4));
+#endif
+#ifdef SYS_epoll_wait
+        case SYS_epoll_wait:
+                return _epoll_wait_ms_((int)a1, PTR(a2), (int)a3,
+                                       (int64_t)(int)a4);
+#endif
+#ifdef SYS_epoll_pwait
+        case SYS_epoll_pwait:
+                return _epoll_wait_ms_((int)a1, PTR(a2), (int)a3,
+                                       (int64_t)(int)a4);
+#endif
+#ifdef SYS_epoll_pwait2
+        case SYS_epoll_pwait2: {
+                const long long *ts64 = (const long long *)PTR(a4);
+                int64_t ms = ts64 ? _timespec_to_ms_(ts64[0], ts64[1]) : -1;
+                return _epoll_wait_ms_((int)a1, PTR(a2), (int)a3, ms);
+        }
 #endif
         default:;
         }
