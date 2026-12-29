@@ -513,17 +513,17 @@ long _brk_(long addr) {
         return current_brk;
 }
 
-static int _pipe_flags_(int fd[2], int cloexec) {
+static int _pipe_flags_(int fd[2], int open_flags) {
         if (!fd) {
                 return -EFAULT;
         }
-        int rfd = _open_("/kernel/pipe", O_RDONLY | cloexec);
+        int rfd = _open_("/kernel/pipe", O_RDONLY | open_flags);
         if (rfd < 0) {
                 return -EMFILE;
         }
         char path[32];
         snprintf(path, sizeof(path), "/proc/self/fd/%d", rfd);
-        int wfd = _open_(path, O_WRONLY | cloexec);
+        int wfd = _open_(path, O_WRONLY | open_flags);
         if (wfd < 0) {
                 _close_(rfd);
                 return -EMFILE;
@@ -545,7 +545,7 @@ int _pipe2_(int fd[2], int flags) {
         if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
                 return -EINVAL;
         }
-        return _pipe_flags_(fd, (flags & O_CLOEXEC) ? O_CLOEXEC : 0);
+        return _pipe_flags_(fd, flags & (O_CLOEXEC | O_NONBLOCK));
 }
 
 static int _dup_min_(int oldfd, int minfd, int cloexec) {
@@ -687,57 +687,83 @@ int _dup3_(int oldfd, int newfd, int flags) {
         return _dup2_flags_(oldfd, newfd, (flags & O_CLOEXEC) ? O_CLOEXEC : 0);
 }
 
+static int _fdinfo_read_(int fd, uint32_t *out_flags) {
+        char path[40];
+        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+        int info_fd = _open_(path, O_RDONLY | O_CLOEXEC);
+        if (info_fd < 0) {
+                return -EBADF;
+        }
+        uint32_t flags = 0;
+        ssize_t n = _read_(info_fd, &flags, sizeof(flags));
+        _close_(info_fd);
+        if (n < (ssize_t)sizeof(flags)) {
+                return -EBADF;
+        }
+        *out_flags = flags;
+        return 0;
+}
+
+static int _fdinfo_write_(int fd, uint32_t flags) {
+        char path[40];
+        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+        int info_fd = _open_(path, O_WRONLY | O_CLOEXEC);
+        if (info_fd < 0) {
+                return -EBADF;
+        }
+        ssize_t n = _write_(info_fd, &flags, sizeof(flags));
+        _close_(info_fd);
+        if (n < (ssize_t)sizeof(flags)) {
+                return -EBADF;
+        }
+        return 0;
+}
+
 static int _fcntl_(int fd, int cmd, long arg) {
         if (fd < 0 || fd >= MAX_TRACKED_FDS) {
                 return -EBADF;
         }
         switch (cmd) {
         case F_GETFD: {
-                char path[40];
-                snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
-                int info_fd = _open_(path, O_RDONLY | O_CLOEXEC);
-                if (info_fd < 0) {
-                        return -EBADF;
-                }
                 uint32_t flags = 0;
-                ssize_t n = _read_(info_fd, &flags, sizeof(flags));
-                _close_(info_fd);
-                if (n < (ssize_t)sizeof(flags)) {
-                        return -EBADF;
+                int rc = _fdinfo_read_(fd, &flags);
+                if (rc < 0) {
+                        return rc;
                 }
-                return (int)flags;
+                return (int)(flags & FD_CLOEXEC);
         }
         case F_SETFD: {
-                char path[40];
-                snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
-                int info_fd = _open_(path, O_WRONLY | O_CLOEXEC);
-                if (info_fd < 0) {
-                        return -EBADF;
+                uint32_t flags = 0;
+                int rc = _fdinfo_read_(fd, &flags);
+                if (rc < 0) {
+                        return rc;
                 }
-                uint32_t flags = (arg & FD_CLOEXEC) ? FD_CLOEXEC : 0;
-                ssize_t n = _write_(info_fd, &flags, sizeof(flags));
-                _close_(info_fd);
-                if (n < (ssize_t)sizeof(flags)) {
-                        return -EBADF;
-                }
-                return 0;
+                flags = (flags & ~((uint32_t)FD_CLOEXEC)) |
+                        ((arg & FD_CLOEXEC) ? FD_CLOEXEC : 0);
+                return _fdinfo_write_(fd, flags);
         }
         case F_DUPFD:
                 return _dup_min_(fd, (int)arg, 0);
         case F_DUPFD_CLOEXEC:
                 return _dup_min_(fd, (int)arg, O_CLOEXEC);
         case F_GETFL: {
-                char path[40];
-                snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
-                int info_fd = _open_(path, O_RDONLY | O_CLOEXEC);
-                if (info_fd < 0) {
-                        return -EBADF;
+                uint32_t flags = 0;
+                int rc = _fdinfo_read_(fd, &flags);
+                if (rc < 0) {
+                        return rc;
                 }
-                _close_(info_fd);
-                return get_fd_mode(fd);
+                return get_fd_mode(fd) | (int)(flags & O_NONBLOCK);
         }
-        case F_SETFL:
-                return 0;
+        case F_SETFL: {
+                uint32_t flags = 0;
+                int rc = _fdinfo_read_(fd, &flags);
+                if (rc < 0) {
+                        return rc;
+                }
+                flags = (flags & ~((uint32_t)O_NONBLOCK)) |
+                        ((arg & O_NONBLOCK) ? O_NONBLOCK : 0);
+                return _fdinfo_write_(fd, flags);
+        }
         default:
                 return -EINVAL;
         }
