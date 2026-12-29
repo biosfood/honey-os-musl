@@ -30,8 +30,61 @@
 
 static int fd_modes[MAX_TRACKED_FDS];
 static off_t fd_offsets[MAX_TRACKED_FDS];
+static char fd_paths[MAX_TRACKED_FDS][192];
 static int fd_modes_initialized = 0;
 static int dup_tmp_fds[MAX_TRACKED_FDS];
+
+static void set_fd_path(int fd, const char *path) {
+        if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+                if (path && path[0] == '/') {
+                        size_t len = strlen(path);
+                        if (len >= sizeof(fd_paths[fd])) {
+                                len = sizeof(fd_paths[fd]) - 1;
+                        }
+                        memcpy(fd_paths[fd], path, len);
+                        fd_paths[fd][len] = '\0';
+                } else {
+                        fd_paths[fd][0] = '\0';
+                }
+        }
+}
+
+static void copy_fd_path(int oldfd, int newfd) {
+        if (oldfd >= 0 && oldfd < MAX_TRACKED_FDS && newfd >= 0 &&
+            newfd < MAX_TRACKED_FDS) {
+                memcpy(fd_paths[newfd], fd_paths[oldfd], sizeof(fd_paths[newfd]));
+        }
+}
+
+static void clear_fd_path(int fd) {
+        if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+                fd_paths[fd][0] = '\0';
+        }
+}
+
+static const char *_resolve_at_(int dirfd, const char *path, char *out,
+                                size_t out_sz) {
+        if (!path || !path[0]) {
+                return path;
+        }
+        if (path[0] == '/') {
+                return path;
+        }
+        if (dirfd >= 0 && dirfd < MAX_TRACKED_FDS && fd_paths[dirfd][0] == '/') {
+                size_t dlen = strlen(fd_paths[dirfd]);
+                if (dlen > 0 && fd_paths[dirfd][dlen - 1] == '/') {
+                        snprintf(out, out_sz, "%s%s", fd_paths[dirfd], path);
+                } else {
+                        snprintf(out, out_sz, "%s/%s", fd_paths[dirfd], path);
+                }
+                return out;
+        }
+        if (dirfd == AT_FDCWD) {
+                snprintf(out, out_sz, "/%s", path);
+                return out;
+        }
+        return NULL;
+}
 
 enum SockState {
         SOCK_NONE = 0,
@@ -194,6 +247,7 @@ extern uint32_t syscall_impl(uint32_t function, uint32_t parameter0,
 int _close_(int fildes) {
         clear_fd_mode(fildes);
         clear_fd_offset(fildes);
+        clear_fd_path(fildes);
         clear_sock_info(fildes);
         return (int)syscall_impl(HONEY_SYS_CLOSE, fildes, 0, 0, 0);
 }
@@ -281,11 +335,17 @@ int _statx_(int dirfd, const char *path, int flags, struct statx *restrict buf) 
         memset(&stat, 0, sizeof(struct stat));
         int result;
         if (path && path[0] != '\0') {
+                char resolved_buf[256];
+                const char *full =
+                    _resolve_at_(dirfd, path, resolved_buf, sizeof(resolved_buf));
+                if (!full) {
+                        return -EBADF;
+                }
                 int open_flags = O_RDONLY;
                 if (flags & AT_SYMLINK_NOFOLLOW) {
                         open_flags |= O_SYMLINK;
                 }
-                int fd = _open_(path, open_flags);
+                int fd = _open_(full, open_flags);
                 if (fd < 0) {
                         return fd;
                 }
@@ -383,6 +443,31 @@ int _symlink_(const char *target, const char *linkpath) {
         return 0;
 }
 
+static ssize_t _readlink_(const char *path, char *buf, size_t bufsiz) {
+        if (!path || !buf) {
+                return -EFAULT;
+        }
+        if (bufsiz == 0) {
+                return -EINVAL;
+        }
+        int fd = _open_(path, O_RDONLY | O_SYMLINK | O_CLOEXEC);
+        if (fd < 0) {
+                return fd;
+        }
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        if (_fstat_(fd, &st) == 0 && st.st_mode != 0 && !S_ISLNK(st.st_mode)) {
+                _close_(fd);
+                return -EINVAL;
+        }
+        ssize_t n = _read_(fd, buf, bufsiz);
+        _close_(fd);
+        while (n > 0 && buf[n - 1] == '\0') {
+                n--;
+        }
+        return n;
+}
+
 pid_t _fork_() { return (int)syscall_impl(HONEY_SYS_FORK, 0, 0, 0, 0); }
 
 int _open_(const char *path, const int oflag, ...) {
@@ -393,6 +478,7 @@ int _open_(const char *path, const int oflag, ...) {
                         return -EEXIST;
                 }
                 set_fd_mode(retval, oflag);
+                set_fd_path(retval, path);
                 if (oflag & O_APPEND) {
                         struct stat st;
                         memset(&st, 0, sizeof(st));
@@ -416,6 +502,7 @@ int _open_(const char *path, const int oflag, ...) {
         retval = (int)syscall_impl(HONEY_SYS_OPEN, U32(path), oflag, 0, 0);
         if (retval >= 0) {
                 set_fd_mode(retval, oflag);
+                set_fd_path(retval, path);
                 if (oflag & O_APPEND) {
                         struct stat st;
                         memset(&st, 0, sizeof(st));
@@ -630,6 +717,7 @@ static int _dup_min_(int oldfd, int minfd, int cloexec) {
         if (result_fd >= 0) {
                 set_fd_mode(result_fd, mode);
                 set_fd_offset(result_fd, get_fd_offset(oldfd));
+                copy_fd_path(oldfd, result_fd);
                 copy_sock_info(oldfd, result_fd);
                 return result_fd;
         }
@@ -649,6 +737,7 @@ int _dup_(int oldfd) {
         }
         set_fd_mode(newfd, mode);
         set_fd_offset(newfd, get_fd_offset(oldfd));
+        copy_fd_path(oldfd, newfd);
         copy_sock_info(oldfd, newfd);
         return newfd;
 }
@@ -680,6 +769,7 @@ static int _dup2_flags_(int oldfd, int newfd, int cloexec) {
         if (probe == newfd) {
                 set_fd_mode(newfd, mode);
                 set_fd_offset(newfd, get_fd_offset(oldfd));
+                copy_fd_path(oldfd, newfd);
                 copy_sock_info(oldfd, newfd);
                 return newfd;
         }
@@ -718,6 +808,7 @@ static int _dup2_flags_(int oldfd, int newfd, int cloexec) {
         if (target_fd == newfd) {
                 set_fd_mode(newfd, mode);
                 set_fd_offset(newfd, get_fd_offset(oldfd));
+                copy_fd_path(oldfd, newfd);
                 copy_sock_info(oldfd, newfd);
                 return newfd;
         }
@@ -2050,8 +2141,13 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
 #endif
         case SYS_open:
                 return _open_(PTR(a1), a2);
-        case SYS_openat:
-                return _open_(PTR(a2), a3);
+        case SYS_openat: {
+                char resolved_buf[256];
+                const char *full =
+                    _resolve_at_(a1, PTR(a2), resolved_buf, sizeof(resolved_buf));
+                if (!full) return -EBADF;
+                return _open_(full, a3);
+        }
         case SYS_write:
                 if (a1 >= 0 && a1 < MAX_TRACKED_FDS &&
                     sock_table[a1].state == SOCK_UDP_DGRAM) {
@@ -2134,13 +2230,36 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
         case SYS_mkdir:
                 return _mkdir_(PTR(a1), a2);
 #ifdef SYS_mkdirat
-        case SYS_mkdirat:
-                return _mkdir_(PTR(a2), a3);
+        case SYS_mkdirat: {
+                char resolved_buf[256];
+                const char *full =
+                    _resolve_at_(a1, PTR(a2), resolved_buf, sizeof(resolved_buf));
+                if (!full) return -EBADF;
+                return _mkdir_(full, a3);
+        }
 #endif
         case SYS_symlink:
                 return _symlink_(PTR(a1), PTR(a2));
-        case SYS_symlinkat:
-                return _symlink_(PTR(a1), PTR(a3));
+        case SYS_symlinkat: {
+                char resolved_buf[256];
+                const char *full =
+                    _resolve_at_(a2, PTR(a3), resolved_buf, sizeof(resolved_buf));
+                if (!full) return -EBADF;
+                return _symlink_(PTR(a1), full);
+        }
+#ifdef SYS_readlink
+        case SYS_readlink:
+                return _readlink_(PTR(a1), PTR(a2), a3);
+#endif
+#ifdef SYS_readlinkat
+        case SYS_readlinkat: {
+                char resolved_buf[256];
+                const char *full =
+                    _resolve_at_(a1, PTR(a2), resolved_buf, sizeof(resolved_buf));
+                if (!full) return -EBADF;
+                return _readlink_(full, PTR(a3), a4);
+        }
+#endif
         case SYS_mknod:
                 if (a2 & S_IFIFO) {
                         return _create_(PTR(a1), FILE_TYPE_FIFO);
