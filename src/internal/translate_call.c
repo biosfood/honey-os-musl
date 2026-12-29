@@ -5,6 +5,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -29,6 +32,44 @@ static int fd_modes[MAX_TRACKED_FDS];
 static off_t fd_offsets[MAX_TRACKED_FDS];
 static int fd_modes_initialized = 0;
 static int dup_tmp_fds[MAX_TRACKED_FDS];
+
+enum SockState {
+        SOCK_NONE = 0,
+        SOCK_UNBOUND = 1,
+        SOCK_TCP_LISTENER = 2,
+        SOCK_TCP_CONN = 3,
+        SOCK_UDP_DGRAM = 4,
+};
+
+typedef struct {
+        uint8_t state;
+        uint8_t sock_type;
+        uint8_t has_peer;
+        uint8_t has_local;
+        uint32_t local_ip;    // network byte order
+        uint16_t local_port;  // host byte order
+        uint32_t peer_ip;     // network byte order
+        uint16_t peer_port;   // host byte order
+        int64_t rcv_timeout_ms;
+        int64_t snd_timeout_ms;
+} SockInfo;
+
+static SockInfo sock_table[MAX_TRACKED_FDS];
+
+static void clear_sock_info(int fd) {
+        if (fd >= 0 && fd < MAX_TRACKED_FDS) {
+                memset(&sock_table[fd], 0, sizeof(SockInfo));
+                sock_table[fd].rcv_timeout_ms = -1;
+                sock_table[fd].snd_timeout_ms = -1;
+        }
+}
+
+static void copy_sock_info(int oldfd, int newfd) {
+        if (oldfd >= 0 && oldfd < MAX_TRACKED_FDS && newfd >= 0 &&
+            newfd < MAX_TRACKED_FDS) {
+                sock_table[newfd] = sock_table[oldfd];
+        }
+}
 
 static void init_fd_modes(void) {
         if (!fd_modes_initialized) {
@@ -153,6 +194,7 @@ extern uint32_t syscall_impl(uint32_t function, uint32_t parameter0,
 int _close_(int fildes) {
         clear_fd_mode(fildes);
         clear_fd_offset(fildes);
+        clear_sock_info(fildes);
         return (int)syscall_impl(HONEY_SYS_CLOSE, fildes, 0, 0, 0);
 }
 
@@ -588,6 +630,7 @@ static int _dup_min_(int oldfd, int minfd, int cloexec) {
         if (result_fd >= 0) {
                 set_fd_mode(result_fd, mode);
                 set_fd_offset(result_fd, get_fd_offset(oldfd));
+                copy_sock_info(oldfd, result_fd);
                 return result_fd;
         }
         return -EBADF;
@@ -606,6 +649,7 @@ int _dup_(int oldfd) {
         }
         set_fd_mode(newfd, mode);
         set_fd_offset(newfd, get_fd_offset(oldfd));
+        copy_sock_info(oldfd, newfd);
         return newfd;
 }
 
@@ -636,6 +680,7 @@ static int _dup2_flags_(int oldfd, int newfd, int cloexec) {
         if (probe == newfd) {
                 set_fd_mode(newfd, mode);
                 set_fd_offset(newfd, get_fd_offset(oldfd));
+                copy_sock_info(oldfd, newfd);
                 return newfd;
         }
 
@@ -673,6 +718,7 @@ static int _dup2_flags_(int oldfd, int newfd, int cloexec) {
         if (target_fd == newfd) {
                 set_fd_mode(newfd, mode);
                 set_fd_offset(newfd, get_fd_offset(oldfd));
+                copy_sock_info(oldfd, newfd);
                 return newfd;
         }
         return -EMFILE;
@@ -1280,6 +1326,721 @@ static int _epoll_wait_ms_(int epfd, struct epoll_event *events, int maxevents,
         return nbytes < 0 ? (int)nbytes : count;
 }
 
+// --- BSD Sockets & Datagrams over /net/{tcp,udp} ---
+
+static uint16_t _bswap16_(uint16_t v) {
+        return (uint16_t)((v >> 8) | (v << 8));
+}
+
+static void _format_ipv4_nbo_(uint32_t ip_nbo, char *buf, size_t len) {
+        const uint8_t *b = (const uint8_t *)&ip_nbo;
+        snprintf(buf, len, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
+static int _parse_ipv4_nbo_(const char *s, uint32_t *out_nbo) {
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        if (sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) {
+                return -1;
+        }
+        if (a > 255 || b > 255 || c > 255 || d > 255) {
+                return -1;
+        }
+        uint8_t bytes[4] = {(uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d};
+        memcpy(out_nbo, bytes, 4);
+        return 0;
+}
+
+static int _swap_fd_preserve_flags_(int target_fd, int new_fd) {
+        if (target_fd < 0 || target_fd >= MAX_TRACKED_FDS || new_fd < 0) {
+                return -EBADF;
+        }
+        SockInfo saved = sock_table[target_fd];
+        uint32_t old_flags = 0;
+        (void)_fdinfo_read_(target_fd, &old_flags);
+
+        if (new_fd != target_fd) {
+                int rc = _dup2_flags_(
+                    new_fd, target_fd,
+                    (old_flags & FD_CLOEXEC) ? O_CLOEXEC : 0);
+                _close_(new_fd);
+                if (rc < 0) {
+                        return rc;
+                }
+        }
+        (void)_fdinfo_write_(target_fd, old_flags);
+        sock_table[target_fd] = saved;
+        return 0;
+}
+
+static uint16_t _fd_rdev_port_(int fd) {
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        if (_fstat_(fd, &st) == 0) {
+                return (uint16_t)(st.st_rdev & 0xFFFF);
+        }
+        return 0;
+}
+
+static int _socket_(int domain, int type, int protocol) {
+        (void)protocol;
+        if (domain != AF_INET) {
+                return -EAFNOSUPPORT;
+        }
+        int base_type = type & 0xF;
+        if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM) {
+                return -EPROTONOSUPPORT;
+        }
+        int open_flags = O_RDWR;
+        if (type & SOCK_CLOEXEC) open_flags |= O_CLOEXEC;
+        if (type & SOCK_NONBLOCK) open_flags |= O_NONBLOCK;
+
+        int fd = _open_("/kernel/null", open_flags);
+        if (fd < 0) {
+                return fd;
+        }
+        if (fd >= MAX_TRACKED_FDS) {
+                _close_(fd);
+                return -EMFILE;
+        }
+        clear_sock_info(fd);
+        sock_table[fd].state = SOCK_UNBOUND;
+        sock_table[fd].sock_type = (uint8_t)base_type;
+        return fd;
+}
+
+static int _ensure_udp_dgram_(int fd, uint32_t local_ip_nbo, uint16_t req_port) {
+        char path[64];
+        snprintf(path, sizeof(path), "/net/udp/dgram/%u", (unsigned)req_port);
+        int real_fd = _open_(path, O_RDWR);
+        if (real_fd < 0) {
+                return real_fd;
+        }
+        uint16_t bound_port = _fd_rdev_port_(real_fd);
+        if (bound_port == 0) {
+                bound_port = req_port;
+        }
+        int rc = _swap_fd_preserve_flags_(fd, real_fd);
+        if (rc < 0) {
+                return rc;
+        }
+        sock_table[fd].state = SOCK_UDP_DGRAM;
+        sock_table[fd].local_ip = local_ip_nbo;
+        sock_table[fd].local_port = bound_port;
+        sock_table[fd].has_local = 1;
+        return 0;
+}
+
+static int _bind_(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (!addr || addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+                return -EINVAL;
+        }
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        if (sin->sin_family != AF_INET) {
+                return -EAFNOSUPPORT;
+        }
+        uint16_t req_port = _bswap16_(sin->sin_port);
+        uint32_t local_ip = sin->sin_addr.s_addr;
+
+        if (sock_table[fd].sock_type == SOCK_STREAM) {
+                if (sock_table[fd].state != SOCK_UNBOUND) {
+                        return -EINVAL;
+                }
+                char path[64];
+                snprintf(path, sizeof(path), "/net/tcp/bind/%u",
+                         (unsigned)req_port);
+                int real_fd = _open_(path, O_RDWR);
+                if (real_fd < 0) {
+                        return real_fd;
+                }
+                uint16_t bound_port = _fd_rdev_port_(real_fd);
+                if (bound_port == 0) {
+                        bound_port = req_port;
+                }
+                int rc = _swap_fd_preserve_flags_(fd, real_fd);
+                if (rc < 0) {
+                        return rc;
+                }
+                sock_table[fd].state = SOCK_TCP_LISTENER;
+                sock_table[fd].local_ip = local_ip;
+                sock_table[fd].local_port = bound_port;
+                sock_table[fd].has_local = 1;
+                return 0;
+        } else if (sock_table[fd].sock_type == SOCK_DGRAM) {
+                if (sock_table[fd].state != SOCK_UNBOUND) {
+                        return -EINVAL;
+                }
+                return _ensure_udp_dgram_(fd, local_ip, req_port);
+        }
+        return -EOPNOTSUPP;
+}
+
+static int _listen_(int fd, int backlog) {
+        (void)backlog;
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (sock_table[fd].sock_type != SOCK_STREAM) {
+                return -EOPNOTSUPP;
+        }
+        if (sock_table[fd].state == SOCK_UNBOUND) {
+                struct sockaddr_in any;
+                memset(&any, 0, sizeof(any));
+                any.sin_family = AF_INET;
+                return _bind_(fd, (const struct sockaddr *)&any, sizeof(any));
+        }
+        if (sock_table[fd].state != SOCK_TCP_LISTENER) {
+                return -EINVAL;
+        }
+        return 0;
+}
+
+static int _accept4_(int fd, struct sockaddr *addr, socklen_t *addrlen,
+                     int flags) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (sock_table[fd].state != SOCK_TCP_LISTENER) {
+                return -EINVAL;
+        }
+        char line[128];
+        ssize_t n = _read_(fd, line, sizeof(line) - 1);
+        if (n < 0) {
+                return (int)n;
+        }
+        if (n == 0) {
+                return -EINVAL;
+        }
+        line[n] = '\0';
+
+        char conn_path[64];
+        char peer_ip_str[32];
+        unsigned int peer_port_u = 0;
+        if (sscanf(line, "%63s %31s %u", conn_path, peer_ip_str,
+                   &peer_port_u) != 3) {
+                return -EIO;
+        }
+
+        int open_flags = O_RDWR;
+        if (flags & SOCK_CLOEXEC) open_flags |= O_CLOEXEC;
+        if (flags & SOCK_NONBLOCK) open_flags |= O_NONBLOCK;
+
+        int client_fd = _open_(conn_path, open_flags);
+        if (client_fd < 0) {
+                return client_fd;
+        }
+        if (client_fd >= MAX_TRACKED_FDS) {
+                _close_(client_fd);
+                return -EMFILE;
+        }
+
+        uint32_t peer_ip = 0;
+        (void)_parse_ipv4_nbo_(peer_ip_str, &peer_ip);
+        uint16_t peer_port = (uint16_t)peer_port_u;
+
+        clear_sock_info(client_fd);
+        sock_table[client_fd].state = SOCK_TCP_CONN;
+        sock_table[client_fd].sock_type = SOCK_STREAM;
+        sock_table[client_fd].local_ip = sock_table[fd].local_ip;
+        sock_table[client_fd].local_port = sock_table[fd].local_port;
+        sock_table[client_fd].has_local = 1;
+        sock_table[client_fd].peer_ip = peer_ip;
+        sock_table[client_fd].peer_port = peer_port;
+        sock_table[client_fd].has_peer = 1;
+
+        if (addr && addrlen && *addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)addr;
+                memset(sin, 0, sizeof(*sin));
+                sin->sin_family = AF_INET;
+                sin->sin_port = _bswap16_(peer_port);
+                sin->sin_addr.s_addr = peer_ip;
+                *addrlen = sizeof(struct sockaddr_in);
+        }
+        return client_fd;
+}
+
+static int _connect_(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (!addr || addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+                return -EINVAL;
+        }
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        if (sin->sin_family != AF_INET) {
+                return -EAFNOSUPPORT;
+        }
+        uint32_t dst_ip = sin->sin_addr.s_addr;
+        uint16_t dst_port = _bswap16_(sin->sin_port);
+
+        if (sock_table[fd].sock_type == SOCK_STREAM) {
+                char ip_str[24];
+                char path[64];
+                _format_ipv4_nbo_(dst_ip, ip_str, sizeof(ip_str));
+                snprintf(path, sizeof(path), "/net/tcp/%s/%u", ip_str,
+                         (unsigned)dst_port);
+                int real_fd = _open_(path, O_RDWR);
+                if (real_fd < 0) {
+                        return real_fd == -ENOENT ? -ECONNREFUSED : real_fd;
+                }
+                uint16_t local_port = _fd_rdev_port_(real_fd);
+                int rc = _swap_fd_preserve_flags_(fd, real_fd);
+                if (rc < 0) {
+                        return rc;
+                }
+                sock_table[fd].state = SOCK_TCP_CONN;
+                sock_table[fd].local_port = local_port;
+                sock_table[fd].has_local = 1;
+                sock_table[fd].peer_ip = dst_ip;
+                sock_table[fd].peer_port = dst_port;
+                sock_table[fd].has_peer = 1;
+                return 0;
+        } else if (sock_table[fd].sock_type == SOCK_DGRAM) {
+                if (sock_table[fd].state == SOCK_UNBOUND) {
+                        int rc = _ensure_udp_dgram_(fd, 0, 0);
+                        if (rc < 0) {
+                                return rc;
+                        }
+                }
+                sock_table[fd].peer_ip = dst_ip;
+                sock_table[fd].peer_port = dst_port;
+                sock_table[fd].has_peer = 1;
+                return 0;
+        }
+        return -EOPNOTSUPP;
+}
+
+static ssize_t _sendto_(int fd, const void *buf, size_t len, int flags,
+                        const struct sockaddr *dest_addr, socklen_t addrlen) {
+        (void)flags;
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (sock_table[fd].sock_type == SOCK_STREAM) {
+                if (sock_table[fd].state != SOCK_TCP_CONN) {
+                        return -ENOTCONN;
+                }
+                return _write_(fd, (void *)buf, len);
+        }
+        if (sock_table[fd].sock_type == SOCK_DGRAM) {
+                if (sock_table[fd].state == SOCK_UNBOUND) {
+                        int rc = _ensure_udp_dgram_(fd, 0, 0);
+                        if (rc < 0) {
+                                return rc;
+                        }
+                }
+                uint32_t dst_ip = 0;
+                uint16_t dst_port = 0;
+                if (dest_addr &&
+                    addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+                        const struct sockaddr_in *sin =
+                            (const struct sockaddr_in *)dest_addr;
+                        if (sin->sin_family != AF_INET) {
+                                return -EAFNOSUPPORT;
+                        }
+                        dst_ip = sin->sin_addr.s_addr;
+                        dst_port = _bswap16_(sin->sin_port);
+                } else if (sock_table[fd].has_peer) {
+                        dst_ip = sock_table[fd].peer_ip;
+                        dst_port = sock_table[fd].peer_port;
+                } else {
+                        return -EDESTADDRREQ;
+                }
+
+                size_t total = 6 + len;
+                uint8_t stack_frame[1506];
+                uint8_t *frame =
+                    total <= sizeof(stack_frame) ? stack_frame : malloc(total);
+                if (!frame) {
+                        return -ENOMEM;
+                }
+                memcpy(frame, &dst_ip, 4);
+                frame[4] = (uint8_t)(dst_port >> 8);
+                frame[5] = (uint8_t)(dst_port & 0xFF);
+                if (len > 0 && buf) {
+                        memcpy(frame + 6, buf, len);
+                }
+                ssize_t w = _write_(fd, frame, total);
+                if (frame != stack_frame) {
+                        free(frame);
+                }
+                if (w < 0) {
+                        return w;
+                }
+                return (ssize_t)len;
+        }
+        return -EOPNOTSUPP;
+}
+
+static ssize_t _recvfrom_(int fd, void *buf, size_t len, int flags,
+                          struct sockaddr *src_addr, socklen_t *addrlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+
+        // Apply MSG_DONTWAIT or SO_RCVTIMEO
+        uint32_t saved_fd_flags = 0;
+        int temp_nonblock = 0;
+        if (flags & MSG_DONTWAIT) {
+                if (_fdinfo_read_(fd, &saved_fd_flags) == 0 &&
+                    !(saved_fd_flags & O_NONBLOCK)) {
+                        _fdinfo_write_(fd, saved_fd_flags | O_NONBLOCK);
+                        temp_nonblock = 1;
+                }
+        } else if (sock_table[fd].rcv_timeout_ms >= 0) {
+                uint32_t cur_flags = 0;
+                if (_fdinfo_read_(fd, &cur_flags) == 0 &&
+                    !(cur_flags & O_NONBLOCK)) {
+                        struct pollfd pfd;
+                        pfd.fd = fd;
+                        pfd.events = POLLIN;
+                        pfd.revents = 0;
+                        int pr = _poll_ms_(&pfd, 1,
+                                           sock_table[fd].rcv_timeout_ms);
+                        if (pr == 0) {
+                                return -EAGAIN;
+                        }
+                        if (pr < 0) {
+                                return pr;
+                        }
+                }
+        }
+
+        ssize_t result = -EINVAL;
+        if (sock_table[fd].sock_type == SOCK_STREAM) {
+                if (sock_table[fd].state != SOCK_TCP_CONN) {
+                        result = -ENOTCONN;
+                } else {
+                        result = _read_(fd, buf, len);
+                        if (result >= 0 && src_addr && addrlen &&
+                            *addrlen >= (socklen_t)sizeof(struct sockaddr_in) &&
+                            sock_table[fd].has_peer) {
+                                struct sockaddr_in *sin =
+                                    (struct sockaddr_in *)src_addr;
+                                memset(sin, 0, sizeof(*sin));
+                                sin->sin_family = AF_INET;
+                                sin->sin_port =
+                                    _bswap16_(sock_table[fd].peer_port);
+                                sin->sin_addr.s_addr = sock_table[fd].peer_ip;
+                                *addrlen = sizeof(struct sockaddr_in);
+                        }
+                }
+        } else if (sock_table[fd].sock_type == SOCK_DGRAM) {
+                if (sock_table[fd].state != SOCK_UDP_DGRAM) {
+                        result = -EINVAL;
+                } else {
+                        uint8_t frame[2054];
+                        while (1) {
+                                ssize_t n = _read_(fd, frame, sizeof(frame));
+                                if (n < 0) {
+                                        result = n;
+                                        break;
+                                }
+                                if (n < 6) {
+                                        result = 0;
+                                        break;
+                                }
+                                uint32_t sip = 0;
+                                memcpy(&sip, frame, 4);
+                                uint16_t sport =
+                                    (uint16_t)(((uint16_t)frame[4] << 8) |
+                                               frame[5]);
+                                if (sock_table[fd].has_peer &&
+                                    (sip != sock_table[fd].peer_ip ||
+                                     sport != sock_table[fd].peer_port)) {
+                                        continue;
+                                }
+                                size_t payload_len = (size_t)(n - 6);
+                                size_t to_copy =
+                                    payload_len < len ? payload_len : len;
+                                if (to_copy > 0 && buf) {
+                                        memcpy(buf, frame + 6, to_copy);
+                                }
+                                if (src_addr && addrlen &&
+                                    *addrlen >=
+                                        (socklen_t)sizeof(struct sockaddr_in)) {
+                                        struct sockaddr_in *sin =
+                                            (struct sockaddr_in *)src_addr;
+                                        memset(sin, 0, sizeof(*sin));
+                                        sin->sin_family = AF_INET;
+                                        sin->sin_port = _bswap16_(sport);
+                                        sin->sin_addr.s_addr = sip;
+                                        *addrlen = sizeof(struct sockaddr_in);
+                                }
+                                result = (ssize_t)to_copy;
+                                break;
+                        }
+                }
+        }
+
+        if (temp_nonblock) {
+                _fdinfo_write_(fd, saved_fd_flags);
+        }
+        return result;
+}
+
+static ssize_t _sendmsg_(int fd, const struct msghdr *msg, int flags) {
+        if (!msg) {
+                return -EFAULT;
+        }
+        if (msg->msg_iovlen == 1) {
+                return _sendto_(fd, msg->msg_iov[0].iov_base,
+                                msg->msg_iov[0].iov_len, flags,
+                                (const struct sockaddr *)msg->msg_name,
+                                msg->msg_namelen);
+        }
+        size_t total = 0;
+        for (int i = 0; i < msg->msg_iovlen; i++) {
+                total += msg->msg_iov[i].iov_len;
+        }
+        uint8_t *tmp = total ? (uint8_t *)malloc(total) : NULL;
+        if (total && !tmp) {
+                return -ENOMEM;
+        }
+        size_t off = 0;
+        for (int i = 0; i < msg->msg_iovlen; i++) {
+                if (msg->msg_iov[i].iov_len > 0) {
+                        memcpy(tmp + off, msg->msg_iov[i].iov_base,
+                               msg->msg_iov[i].iov_len);
+                        off += msg->msg_iov[i].iov_len;
+                }
+        }
+        ssize_t res = _sendto_(fd, tmp, total, flags,
+                               (const struct sockaddr *)msg->msg_name,
+                               msg->msg_namelen);
+        if (tmp) free(tmp);
+        return res;
+}
+
+static ssize_t _recvmsg_(int fd, struct msghdr *msg, int flags) {
+        if (!msg) {
+                return -EFAULT;
+        }
+        msg->msg_controllen = 0;
+        msg->msg_flags = 0;
+        if (msg->msg_iovlen == 1) {
+                socklen_t alen = msg->msg_namelen;
+                ssize_t r = _recvfrom_(fd, msg->msg_iov[0].iov_base,
+                                       msg->msg_iov[0].iov_len, flags,
+                                       (struct sockaddr *)msg->msg_name,
+                                       msg->msg_name ? &alen : NULL);
+                if (r >= 0 && msg->msg_name) {
+                        msg->msg_namelen = alen;
+                }
+                return r;
+        }
+        size_t total = 0;
+        for (int i = 0; i < msg->msg_iovlen; i++) {
+                total += msg->msg_iov[i].iov_len;
+        }
+        uint8_t *tmp = total ? (uint8_t *)malloc(total) : NULL;
+        if (total && !tmp) {
+                return -ENOMEM;
+        }
+        socklen_t alen = msg->msg_namelen;
+        ssize_t r = _recvfrom_(fd, tmp, total, flags,
+                               (struct sockaddr *)msg->msg_name,
+                               msg->msg_name ? &alen : NULL);
+        if (r > 0) {
+                if (msg->msg_name) {
+                        msg->msg_namelen = alen;
+                }
+                size_t rem = (size_t)r;
+                size_t off = 0;
+                for (int i = 0; i < msg->msg_iovlen && rem > 0; i++) {
+                        size_t chunk = msg->msg_iov[i].iov_len < rem
+                                           ? msg->msg_iov[i].iov_len
+                                           : rem;
+                        if (chunk > 0) {
+                                memcpy(msg->msg_iov[i].iov_base, tmp + off,
+                                       chunk);
+                                off += chunk;
+                                rem -= chunk;
+                        }
+                }
+        }
+        if (tmp) free(tmp);
+        return r;
+}
+
+static int _getsockname_(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (!addr || !addrlen ||
+            *addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+                return -EINVAL;
+        }
+        struct sockaddr_in *sin = (struct sockaddr_in *)addr;
+        memset(sin, 0, sizeof(*sin));
+        sin->sin_family = AF_INET;
+        sin->sin_port = _bswap16_(sock_table[fd].local_port);
+        sin->sin_addr.s_addr = sock_table[fd].local_ip;
+        *addrlen = sizeof(struct sockaddr_in);
+        return 0;
+}
+
+static int _getpeername_(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (!sock_table[fd].has_peer) {
+                return -ENOTCONN;
+        }
+        if (!addr || !addrlen ||
+            *addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+                return -EINVAL;
+        }
+        struct sockaddr_in *sin = (struct sockaddr_in *)addr;
+        memset(sin, 0, sizeof(*sin));
+        sin->sin_family = AF_INET;
+        sin->sin_port = _bswap16_(sock_table[fd].peer_port);
+        sin->sin_addr.s_addr = sock_table[fd].peer_ip;
+        *addrlen = sizeof(struct sockaddr_in);
+        return 0;
+}
+
+static int _setsockopt_(int fd, int level, int optname, const void *optval,
+                        socklen_t optlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (level == SOL_SOCKET) {
+                if ((optname == SO_RCVTIMEO || optname == 20) && optval) {
+                        int64_t sec = 0, usec = 0;
+                        if (optlen >= 16) {
+                                const struct timeval *tv =
+                                    (const struct timeval *)optval;
+                                sec = tv->tv_sec;
+                                usec = tv->tv_usec;
+                        } else if (optlen >= 8) {
+                                const long *tv32 = (const long *)optval;
+                                sec = tv32[0];
+                                usec = tv32[1];
+                        }
+                        if (sec == 0 && usec == 0) {
+                                sock_table[fd].rcv_timeout_ms = -1;
+                        } else {
+                                sock_table[fd].rcv_timeout_ms =
+                                    sec * 1000LL + (usec + 999LL) / 1000LL;
+                        }
+                        return 0;
+                }
+                if ((optname == SO_SNDTIMEO || optname == 21) && optval) {
+                        return 0;
+                }
+                return 0;
+        }
+        if (level == IPPROTO_TCP || level == IPPROTO_IP) {
+                return 0;
+        }
+        return 0;
+}
+
+static int _getsockopt_(int fd, int level, int optname, void *optval,
+                        socklen_t *optlen) {
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        if (!optval || !optlen || *optlen < (socklen_t)sizeof(int)) {
+                return -EINVAL;
+        }
+        int val = 0;
+        if (level == SOL_SOCKET) {
+                switch (optname) {
+                case SO_ERROR:
+                        val = 0;
+                        break;
+                case SO_TYPE:
+                        val = sock_table[fd].sock_type;
+                        break;
+                case SO_ACCEPTCONN:
+                        val = (sock_table[fd].state == SOCK_TCP_LISTENER) ? 1 : 0;
+                        break;
+                case SO_REUSEADDR:
+                        val = 1;
+                        break;
+                default:
+                        val = 0;
+                        break;
+                }
+        }
+        memcpy(optval, &val, sizeof(int));
+        *optlen = sizeof(int);
+        return 0;
+}
+
+static int _shutdown_(int fd, int how) {
+        (void)how;
+        if (fd < 0 || fd >= MAX_TRACKED_FDS ||
+            sock_table[fd].state == SOCK_NONE) {
+                return -ENOTSOCK;
+        }
+        return 0;
+}
+
+static ssize_t _readv_(int fd, const struct iovec *iov, int iovcnt) {
+        if (iovcnt < 0) return -EINVAL;
+        if (iovcnt == 0) return 0;
+        if (fd >= 0 && fd < MAX_TRACKED_FDS &&
+            sock_table[fd].state == SOCK_UDP_DGRAM) {
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_iov = (struct iovec *)iov;
+                msg.msg_iovlen = iovcnt;
+                return _recvmsg_(fd, &msg, 0);
+        }
+        ssize_t total = 0;
+        for (int i = 0; i < iovcnt; i++) {
+                if (iov[i].iov_len == 0) continue;
+                ssize_t r = _read_(fd, iov[i].iov_base, iov[i].iov_len);
+                if (r < 0) {
+                        return total > 0 ? total : r;
+                }
+                total += r;
+                if ((size_t)r < iov[i].iov_len) {
+                        break;
+                }
+        }
+        return total;
+}
+
+static long _socketcall_dispatch_(int call, const long *args) {
+        if (!args) return -EFAULT;
+        switch (call) {
+        case 1:  return _socket_(args[0], args[1], args[2]);
+        case 2:  return _bind_(args[0], PTR(args[1]), args[2]);
+        case 3:  return _connect_(args[0], PTR(args[1]), args[2]);
+        case 4:  return _listen_(args[0], args[1]);
+        case 5:  return _accept4_(args[0], PTR(args[1]), PTR(args[2]), 0);
+        case 6:  return _getsockname_(args[0], PTR(args[1]), PTR(args[2]));
+        case 7:  return _getpeername_(args[0], PTR(args[1]), PTR(args[2]));
+        case 9:  return _sendto_(args[0], PTR(args[1]), args[2], args[3], NULL, 0);
+        case 10: return _recvfrom_(args[0], PTR(args[1]), args[2], args[3], NULL, NULL);
+        case 11: return _sendto_(args[0], PTR(args[1]), args[2], args[3], PTR(args[4]), args[5]);
+        case 12: return _recvfrom_(args[0], PTR(args[1]), args[2], args[3], PTR(args[4]), PTR(args[5]));
+        case 13: return _shutdown_(args[0], args[1]);
+        case 14: return _setsockopt_(args[0], args[1], args[2], PTR(args[3]), args[4]);
+        case 15: return _getsockopt_(args[0], args[1], args[2], PTR(args[3]), PTR(args[4]));
+        case 16: return _sendmsg_(args[0], PTR(args[1]), args[2]);
+        case 17: return _recvmsg_(args[0], PTR(args[1]), args[2]);
+        case 18: return _accept4_(args[0], PTR(args[1]), PTR(args[2]), args[3]);
+        default: return -ENOSYS;
+        }
+}
+
 long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                     long a6) {
         switch (n) {
@@ -1292,6 +2053,10 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
         case SYS_openat:
                 return _open_(PTR(a2), a3);
         case SYS_write:
+                if (a1 >= 0 && a1 < MAX_TRACKED_FDS &&
+                    sock_table[a1].state == SOCK_UDP_DGRAM) {
+                        return _sendto_(a1, PTR(a2), a3, 0, NULL, 0);
+                }
                 return _write_(a1, PTR(a2), a3);
 #ifdef SYS_pwrite64
         case SYS_pwrite64:
@@ -1301,9 +2066,25 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                 return _pwrite_(a1, PTR(a2), a3, a4);
 #endif
         case SYS_writev:
+                if (a1 >= 0 && a1 < MAX_TRACKED_FDS &&
+                    sock_table[a1].state == SOCK_UDP_DGRAM) {
+                        struct msghdr msg;
+                        memset(&msg, 0, sizeof(msg));
+                        msg.msg_iov = (struct iovec *)PTR(a2);
+                        msg.msg_iovlen = a3;
+                        return _sendmsg_(a1, &msg, 0);
+                }
                 return _writev_(a1, PTR(a2), a3);
         case SYS_read:
+                if (a1 >= 0 && a1 < MAX_TRACKED_FDS &&
+                    sock_table[a1].state == SOCK_UDP_DGRAM) {
+                        return _recvfrom_(a1, PTR(a2), a3, 0, NULL, NULL);
+                }
                 return _read_(a1, PTR(a2), a3);
+#ifdef SYS_readv
+        case SYS_readv:
+                return _readv_(a1, PTR(a2), a3);
+#endif
 #ifdef SYS_pread64
         case SYS_pread64:
                 return _pread_(a1, PTR(a2), a3, a4);
@@ -1564,6 +2345,66 @@ long translate_call(long n, long a1, long a2, long a3, long a4, long a5,
                 int64_t ms = ts64 ? _timespec_to_ms_(ts64[0], ts64[1]) : -1;
                 return _epoll_wait_ms_((int)a1, PTR(a2), (int)a3, ms);
         }
+#endif
+#ifdef SYS_socket
+        case SYS_socket:
+                return _socket_(a1, a2, a3);
+#endif
+#ifdef SYS_bind
+        case SYS_bind:
+                return _bind_(a1, PTR(a2), a3);
+#endif
+#ifdef SYS_connect
+        case SYS_connect:
+                return _connect_(a1, PTR(a2), a3);
+#endif
+#ifdef SYS_listen
+        case SYS_listen:
+                return _listen_(a1, a2);
+#endif
+#ifdef SYS_accept4
+        case SYS_accept4:
+                return _accept4_(a1, PTR(a2), PTR(a3), a4);
+#endif
+#ifdef SYS_getsockname
+        case SYS_getsockname:
+                return _getsockname_(a1, PTR(a2), PTR(a3));
+#endif
+#ifdef SYS_getpeername
+        case SYS_getpeername:
+                return _getpeername_(a1, PTR(a2), PTR(a3));
+#endif
+#ifdef SYS_sendto
+        case SYS_sendto:
+                return _sendto_(a1, PTR(a2), a3, a4, PTR(a5), a6);
+#endif
+#ifdef SYS_recvfrom
+        case SYS_recvfrom:
+                return _recvfrom_(a1, PTR(a2), a3, a4, PTR(a5), PTR(a6));
+#endif
+#ifdef SYS_sendmsg
+        case SYS_sendmsg:
+                return _sendmsg_(a1, PTR(a2), a3);
+#endif
+#ifdef SYS_recvmsg
+        case SYS_recvmsg:
+                return _recvmsg_(a1, PTR(a2), a3);
+#endif
+#ifdef SYS_setsockopt
+        case SYS_setsockopt:
+                return _setsockopt_(a1, a2, a3, PTR(a4), a5);
+#endif
+#ifdef SYS_getsockopt
+        case SYS_getsockopt:
+                return _getsockopt_(a1, a2, a3, PTR(a4), PTR(a5));
+#endif
+#ifdef SYS_shutdown
+        case SYS_shutdown:
+                return _shutdown_(a1, a2);
+#endif
+#ifdef SYS_socketcall
+        case SYS_socketcall:
+                return _socketcall_dispatch_(a1, PTR(a2));
 #endif
         default:;
         }
